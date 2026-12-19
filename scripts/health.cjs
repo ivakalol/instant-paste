@@ -3,7 +3,7 @@ const { existsSync, readFileSync } = require('node:fs');
 
 async function check() {
   const local = existsSync('.env') ? parse(readFileSync('.env')) : {};
-  const password = [REDACTED_SECRET] ?? local.HEALTH_PASSWORD;
+  const password = process.env.HEALTH_PASSWORD ?? local.HEALTH_PASSWORD;
   const headers = password
     ? { Authorization: 'Basic ' + Buffer.from('health:' + password).toString('base64') }
     : {};
