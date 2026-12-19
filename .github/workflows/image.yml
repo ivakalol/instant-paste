@@ -1,0 +1,113 @@
+name: InstantPaste ARM64 image
+on:
+  pull_request:
+  push:
+    branches: [main, codex/instantpaste-arm64]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  IMAGE: ghcr.io/ivakalol/instant-paste
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - name: Build and verify the runtime image
+        env:
+          HEALTH_PASSWORD: ci-health-only-never-use-in-production
+        run: |
+          tag="$IMAGE:sha-$GITHUB_SHA"
+          docker buildx build --platform linux/arm64 --provenance=false --load \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$tag" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$tag")" = linux/arm64
+          docker run -d --name instantpaste-ci -p 127.0.0.1:3100:3000 \
+            -e HEALTH_PASSWORD -e ALLOWED_ORIGINS=https://candidate.example.test \
+            -e LARGE_FILE_PASSWORD=ci-file-only-never-use-in-production "$tag"
+          trap 'docker rm -f instantpaste-ci >/dev/null' EXIT
+          for i in {1..30}; do
+            if [[ $(docker inspect --format '{{.State.Health.Status}}' instantpaste-ci) == healthy ]]; then break; fi
+            sleep 2
+          done
+          test "$(docker inspect --format '{{.State.Health.Status}}' instantpaste-ci)" = healthy
+          node tests/smoke.cjs
+          if [[ $GITHUB_EVENT_NAME == push ]]; then docker save "$tag" -o "$RUNNER_TEMP/instantpaste.tar"; fi
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: verified-arm64-image
+          path: ${{ runner.temp }}/instantpaste.tar
+          retention-days: 1
+
+  publish:
+    if: github.event_name == 'push'
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-arm64-image
+          path: ${{ runner.temp }}
+      - id: push
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          docker load -i "$RUNNER_TEMP/instantpaste.tar"
+          tag="$IMAGE:sha-$GITHUB_SHA"
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for attempt in 1 2 3; do
+            if docker push "$tag" 2>&1 | tee "$RUNNER_TEMP/push.log"; then break; fi
+            if [[ $attempt == 3 ]] || ! grep -Eqi 'unknown blob|blob unknown' "$RUNNER_TEMP/push.log"; then exit 1; fi
+            sleep "$((attempt * 5))"
+          done
+          digest=$(awk '/digest: sha256:/ {print $(NF-2)}' "$RUNNER_TEMP/push.log")
+          [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf 'image=%s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_OUTPUT"
+          printf 'Published %s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && vars.INSTANTPASTE_IMAGE_MODE == 'true'
+    needs: publish
+    runs-on: [self-hosted, Linux, ARM64, instantpaste-production]
+    environment: production
+    concurrency:
+      group: instantpaste-production
+      cancel-in-progress: false
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - env:
+          GHCR_TOKEN: ${{ github.token }}
+          RELEASE_IMAGE: ${{ needs.publish.outputs.image }}
+        run: |
+          head=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_TOKEN" |
+            curl -fsS --config - "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er .object.sha)
+          if [[ $head != "$GITHUB_SHA" ]]; then echo 'Superseded by main'; exit 0; fi
+          export INSTANTPASTE_REGISTRY_CONFIG
+          INSTANTPASTE_REGISTRY_CONFIG=$(mktemp -d "$RUNNER_TEMP/instantpaste-auth.XXXXXX")
+          trap 'rm -f -- "$INSTANTPASTE_REGISTRY_CONFIG/config.json"; rmdir -- "$INSTANTPASTE_REGISTRY_CONFIG"' EXIT
+          umask 077
+          printf '%s\n' "$GHCR_TOKEN" | jq -Rn --arg user "$GITHUB_ACTOR" \
+            '{auths: {"ghcr.io": {auth: (($user + ":" + input) | @base64)}}}' > "$INSTANTPASTE_REGISTRY_CONFIG/config.json"
+          unset GHCR_TOKEN
+          bash scripts/deploy-production.sh deploy "$RELEASE_IMAGE"

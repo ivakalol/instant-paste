@@ -11,6 +11,7 @@ permissions:
 jobs:
   # Задача 1: Изпълнява се в облака на GitHub
   build-and-deploy:
+    if: vars.INSTANTPASTE_IMAGE_MODE != 'true'
     runs-on: ubuntu-latest
 
     steps:
