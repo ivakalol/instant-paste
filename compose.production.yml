@@ -1,0 +1,27 @@
+name: instant-paste
+services:
+  app:
+    image: ${INSTANTPASTE_IMAGE:?Set the approved GHCR digest}
+    platform: linux/arm64
+    pull_policy: never
+    restart: unless-stopped
+    init: true
+    user: "${INSTANTPASTE_UID:?Set host UID}:${INSTANTPASTE_GID:?Set host GID}"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+    volumes:
+      - type: bind
+        source: ${INSTANTPASTE_ENV_FILE:?Set existing production dotenv path}
+        target: /app/.env
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "3000:3000"
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

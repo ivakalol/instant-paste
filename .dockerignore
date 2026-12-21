@@ -1,0 +1,17 @@
+**
+!Dockerfile
+!package.json
+!package-lock.json
+!server.js
+!server/
+!server/**
+!client/
+!client/package.json
+!client/package-lock.json
+!client/tsconfig.json
+!client/src/
+!client/src/**
+!client/public/
+!client/public/**
+!scripts/
+!scripts/health.cjs
