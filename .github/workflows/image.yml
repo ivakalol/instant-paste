@@ -15,12 +15,16 @@ jobs:
   verify:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
+    outputs:
+      image_id: ${{ steps.test.outputs.image_id }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - run: npm ci
+      - run: bash tests/deployment.sh
       - name: Build and verify the runtime image
+        id: test
         env:
           HEALTH_PASSWORD: ci-health-only-never-use-in-production
         run: |
@@ -33,12 +37,13 @@ jobs:
             -e HEALTH_PASSWORD -e ALLOWED_ORIGINS=https://candidate.example.test \
             -e LARGE_FILE_PASSWORD=ci-file-only-never-use-in-production "$tag"
           trap 'docker rm -f instantpaste-ci >/dev/null' EXIT
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if [[ $(docker inspect --format '{{.State.Health.Status}}' instantpaste-ci) == healthy ]]; then break; fi
             sleep 2
           done
           test "$(docker inspect --format '{{.State.Health.Status}}' instantpaste-ci)" = healthy
           node tests/smoke.cjs
+          printf 'image_id=%s\n' "$(docker image inspect --format '{{.Id}}' "$tag")" >> "$GITHUB_OUTPUT"
           if [[ $GITHUB_EVENT_NAME == push ]]; then docker save "$tag" -o "$RUNNER_TEMP/instantpaste.tar"; fi
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'
@@ -65,9 +70,13 @@ jobs:
       - id: push
         env:
           GHCR_TOKEN: ${{ github.token }}
+          VERIFIED_IMAGE_ID: ${{ needs.verify.outputs.image_id }}
         run: |
           docker load -i "$RUNNER_TEMP/instantpaste.tar"
           tag="$IMAGE:sha-$GITHUB_SHA"
+          [[ $VERIFIED_IMAGE_ID =~ ^sha256:[0-9a-f]{64}$ ]]
+          test "$(docker image inspect --format '{{.Id}}' "$tag")" = "$VERIFIED_IMAGE_ID"
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$tag")" = "linux/arm64 $GITHUB_SHA"
           trap 'docker logout ghcr.io >/dev/null' EXIT
           printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           for attempt in 1 2 3; do
@@ -81,7 +90,7 @@ jobs:
           printf 'Published %s@%s\n' "$IMAGE" "$digest" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    if: github.ref == 'refs/heads/main' && vars.INSTANTPASTE_IMAGE_MODE == 'true'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.INSTANTPASTE_IMAGE_MODE == 'true'
     needs: publish
     runs-on: [self-hosted, Linux, ARM64, instantpaste-production]
     environment: production
@@ -91,23 +100,20 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      packages: read
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - env:
-          GHCR_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_IMAGE: ${{ needs.publish.outputs.image }}
         run: |
-          head=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_TOKEN" |
+          head=$(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" |
             curl -fsS --config - "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/git/ref/heads/main" | jq -er .object.sha)
           if [[ $head != "$GITHUB_SHA" ]]; then echo 'Superseded by main'; exit 0; fi
-          export INSTANTPASTE_REGISTRY_CONFIG
-          INSTANTPASTE_REGISTRY_CONFIG=$(mktemp -d "$RUNNER_TEMP/instantpaste-auth.XXXXXX")
-          trap 'rm -f -- "$INSTANTPASTE_REGISTRY_CONFIG/config.json"; rmdir -- "$INSTANTPASTE_REGISTRY_CONFIG"' EXIT
-          umask 077
-          printf '%s\n' "$GHCR_TOKEN" | jq -Rn --arg user "$GITHUB_ACTOR" \
-            '{auths: {"ghcr.io": {auth: (($user + ":" + input) | @base64)}}}' > "$INSTANTPASTE_REGISTRY_CONFIG/config.json"
-          unset GHCR_TOKEN
+          unset GH_TOKEN
+          export INSTANTPASTE_ENV_FILE="$HOME/.config/instant-paste/production.env"
+          export INSTANTPASTE_EXPECTED_REVISION="$GITHUB_SHA"
+          test -f "$INSTANTPASTE_ENV_FILE" && test -O "$INSTANTPASTE_ENV_FILE" &&
+            test "$(stat -c %a "$INSTANTPASTE_ENV_FILE")" = 600
           bash scripts/deploy-production.sh deploy "$RELEASE_IMAGE"

@@ -91,8 +91,47 @@ Keep the active image cached. After subsequent image deployments, retain the
 previous digest as well. The script uses a pending checkpoint to recover an
 interrupted replacement.
 
-Automatic image deployment requires separate approval. Before enabling it,
-configure the `instantpaste-production` runner label, the protected
-`production` environment, and read access to the GHCR package. Configure the
-workflow to use the private production dotenv path; the current automated
-job defaults to the legacy checkout's `.env`.
+## Automatic releases after approval
+
+Merge the reviewed PR while the repository variable
+`INSTANTPASTE_IMAGE_MODE` stays unset. This retires the legacy workflow and
+lets the hosted main run verify and publish its image. After separate approval
+set the variable to `true`. Rerun the whole latest `main` workflow if deploying
+that revision immediately, or wait for the next `main` push. The production
+job requires the repository owner's environment approval.
+
+The production environment accepts only the `main` branch, with admin bypass
+disabled. The deploy job requires the repository's Pi runner with the
+`instantpaste-production` label. The job discards superseded main runs. A
+GitHub concurrency group and a Pi filesystem lock serialize deployments.
+Leave the legacy workflow disabled until the merge removes it.
+
+The hosted verify job tests the Linux ARM64 container and the deployment
+lifecycle. The publish job gives `packages: write` only to its job token and
+checks the packaged image ID and Git revision before uploading. The Pi pulls
+the public GHCR package anonymously. The deploy job has only
+`contents: read`, uses the digest from the successful publish job in the same
+run and validates its Linux ARM64 revision after pull.
+
+The Pi runner uses `~/.config/instant-paste/production.env`, owned by
+`ivko` with mode 600 and mounted read-only. Keep the public production origin
+and the existing passwords in that file. Include this path in any private
+configuration backup before relying on that backup for recovery.
+
+Deploying the already-running healthy digest exits before the registry pull,
+Compose changes, or release-state writes. An unhealthy or mismatched live
+container requires operator inspection. For a different digest the script
+keeps the previous healthy version cached, waits for health, and restores the
+previous version if the replacement fails. An interrupted change leaves a
+pending checkpoint. Run `bash scripts/deploy-production.sh rollback` from the
+reviewed checkout before retrying. The script retains the prior release
+marker across recovery and supports the first manual cutover's two-line
+checkpoint.
+
+If returning to PM2, re-enable `pm2-ivko.service` after confirming the old
+application serves traffic. When working after a reboot, the script can
+restore the retained single-app PM2 dump if the daemon no longer has the app
+definition. A manual cutover from PM2 with the reviewed script requires
+`INSTANTPASTE_EXPECTED_REVISION` set to the full commit from the successful
+workflow that published the digest. The historical Pi cutover wrapper
+uses its own pinned script and pinned digest.
