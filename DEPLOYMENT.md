@@ -55,6 +55,21 @@ read-only. Keep Cloudflare pointed at port 3000.
    Tailscale throughout monitoring. Review the private `cutover.log` for the
    final outcome.
 
+## Current production state
+
+The manual cutover completed and passed all ten one-minute checks. Public
+HTTP and WebSocket upgrades passed through Cloudflare. The initial and final
+public smoke tests verified rooms, clipboard, and text and binary file relay.
+The container finished healthy with zero restarts. Home Assistant and Spendime
+passed local HTTP checks, and SSH worked over the LAN and Cloudflare. The Pi
+was online in Tailscale throughout monitoring. Direct Tailscale SSH was
+unverified because the laptop was disconnected from the tailnet.
+
+Docker is enabled at boot and the live container uses `unless-stopped`.
+The original PM2 app is stopped and its systemd unit is disabled at boot. Its
+saved dumps match the private recovery copies. The legacy workflow is
+disabled and automatic image mode is off. No reboot was performed.
+
 ## Recovery
 
 The script rolls back on a critical failure and re-enables PM2 at boot. For a
